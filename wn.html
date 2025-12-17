@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>wn — find nonce</title>
+  <style>
+    body { font-family: system-ui,Segoe UI,Roboto,Arial; padding: 18px; max-width: 900px; }
+    label { display:block; margin-top: 12px; font-weight:600 }
+    textarea { width:100%; height:100px; font-family: monospace; }
+    input[type=text], input[type=number] { width: 200px; }
+    button { margin-top: 12px; padding: 8px 12px; }
+    pre { background:#f6f6f6; padding:12px; white-space:pre-wrap }
+  </style>
+</head>
+<body>
+  <h1>Find Nonce (wn)</h1>
+
+  <label for="msgHex">Message (hex)</label>
+  <textarea id="msgHex" placeholder="Enter hex string, e.g. deadbeef..."></textarea>
+
+  <label for="checksum">Checksum (integer)</label>
+  <input id="checksum" type="number" value="2550" />
+
+  <label for="maxNonce">Max nonces to try</label>
+  <input id="maxNonce" type="number" value="10000000" />
+
+  <label for="chunkSize">Chunk size per tick (controls UI responsiveness)</label>
+  <input id="chunkSize" type="number" value="5000" />
+
+  <div>
+    <button id="start">Find Nonce</button>
+    <button id="stop">Stop</button>
+  </div>
+
+  <h3>Result</h3>
+  <pre id="output">Idle.</pre>
+
+  <!-- libraries used by scripts in this repo -->
+  <script src="lib/buffer-6.0.3.js"></script>
+  <script src="lib/bitcoinjs-lib.js"></script>
+  <script src="js/script.js"></script>
+
+  <script>
+    // helpers used by the UI (some helpers like op_hash160, op_cat and sumBytes
+    // are defined in js/script.js and available globally)
+
+    function hexToUint8Array(hex) {
+      if (!hex) return new Uint8Array(0);
+      hex = hex.replace(/\s+/g, '');
+      if (hex.startsWith('0x') || hex.startsWith('0X')) hex = hex.slice(2);
+      if (hex.length % 2) hex = '0' + hex;
+      var len = hex.length / 2;
+      var out = new Uint8Array(len);
+      for (var i = 0; i < len; i++) out[i] = parseInt(hex.substr(i*2,2), 16);
+      return out;
+    }
+
+    function u8ToHex(u8) {
+      var s = '';
+      for (var i = 0; i < u8.length; i++) {
+        var h = u8[i].toString(16);
+        if (h.length === 1) h = '0' + h;
+        s += h;
+      }
+      return s;
+    }
+
+    // Async chunked search to avoid freezing the UI. Uses the global
+    // helpers defined in js/script.js: op_cat, op_hash160, sumBytes, intToLEUint8Array.
+    function findNonceAsync(msg, checksum, opts, onProgress, onDone) {
+      opts = opts || {};
+      var nonceLen = opts.nonceLen || 4;
+      var maxNonce = (typeof opts.maxNonce === 'number') ? opts.maxNonce : 0xFFFFFFFF;
+      var chunkSize = opts.chunkSize || 5000;
+
+      var n = 0;
+      var stopped = false;
+
+      function stop() { stopped = true; }
+
+      function step() {
+        var end = Math.min(n + chunkSize - 1, maxNonce);
+        for (; n <= end; n++) {
+          var nonce = intToScriptNum(n);
+          var h160 = op_hash160(op_cat(msg, nonce));
+          if (sumBytes(h160) === checksum) {
+            onDone({ found: true, nonce: n, nonceBytes: nonce, hash: h160 });
+            return { stop: stop };
+          }
+        }
+
+        if (n > maxNonce) {
+          onDone({ found: false });
+          return { stop: stop };
+        }
+
+        if (onProgress) onProgress(n);
+        if (stopped) { onDone({ found: false, stopped: true }); return { stop: stop }; }
+        // schedule next chunk
+        setTimeout(step, 0);
+      }
+
+      setTimeout(step, 0);
+      return { stop: stop };
+    }
+
+    // UI wiring
+    var startBtn = document.getElementById('start');
+    var stopBtn = document.getElementById('stop');
+    var output = document.getElementById('output');
+    var controller = null;
+
+    startBtn.addEventListener('click', function() {
+      output.textContent = 'Preparing...';
+      var hex = document.getElementById('msgHex').value.trim();
+      var msg = hexToUint8Array(hex);
+      var checksum = parseInt(document.getElementById('checksum').value, 10);
+      var maxNonce = parseInt(document.getElementById('maxNonce').value, 10);
+      var chunkSize = parseInt(document.getElementById('chunkSize').value, 10) || 5000;
+
+      if (isNaN(checksum)) { output.textContent = 'Checksum must be a number.'; return; }
+      if (isNaN(maxNonce) || maxNonce < 0) maxNonce = 0xFFFFFFFF;
+
+      output.textContent = 'Searching (this may take time)...\n';
+
+      controller = findNonceAsync(msg, checksum, { nonceLen: 4, maxNonce: maxNonce, chunkSize: chunkSize },
+        function(progress) {
+          output.textContent = 'Tried nonces up to: ' + progress + '\n';
+        },
+        function(result) {
+          if (result && result.found) {
+            var be = new Uint8Array(result.nonceBytes.length);
+            for (var i = 0; i < result.nonceBytes.length; i++) be[i] = result.nonceBytes[result.nonceBytes.length - 1 - i];
+            output.textContent = 'Found!\n' +
+              'nonce (number): ' + result.nonce + '\n' +
+              'nonce (little-endian hex): 0x' + u8ToHex(result.nonceBytes) + '\n' +
+              'nonce (big-endian hex): 0x' + u8ToHex(be) + '\n' +
+              'hash160: 0x' + u8ToHex(result.hash) + '\n' +
+              'checksum (sum bytes): ' + sumBytes(result.hash) + '\n';
+          } else if (result && result.stopped) {
+            output.textContent = 'Search stopped by user.';
+          } else {
+            output.textContent = 'No nonce found within maxNonce.';
+          }
+          controller = null;
+        }
+      );
+    });
+
+    stopBtn.addEventListener('click', function() {
+      if (controller && controller.stop) controller.stop();
+    });
+  </script>
+</body>
+</html>

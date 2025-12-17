@@ -23,6 +23,79 @@ function op_cat(i1, i2)
     return o;
 }
 
+// Convert a non-negative integer to a Uint8Array of `len` bytes (little-endian)
+function intToLEUint8Array(n, len)
+{
+    var out = new Uint8Array(len);
+    for (var i = 0; i < len; i++) {
+        out[i] = n & 0xff;
+        n = n >>> 8;
+    }
+    return out;
+}
+
+// Encode integer using Bitcoin Script's minimal numeric encoding.
+// Returns a Uint8Array with little-endian magnitude and sign bit in the
+// most-significant byte. For zero returns an empty Uint8Array.
+function intToScriptNum(n)
+{
+    if (n === 0) return new Uint8Array(0);
+    var negative = n < 0;
+    var absvalue = negative ? -n : n;
+    var out = [];
+    while (absvalue > 0) {
+        out.push(absvalue & 0xff);
+        absvalue = Math.floor(absvalue / 256);
+    }
+
+    // If the most significant byte has the highest bit set, append a
+    // padding byte to avoid being interpreted as negative. For negative
+    // numbers set the sign bit instead.
+    var last = out[out.length - 1];
+    if (last & 0x80) {
+        out.push(negative ? 0x80 : 0x00);
+    } else if (negative) {
+        out[out.length - 1] = last | 0x80;
+    }
+
+    return new Uint8Array(out);
+}
+
+// Sum all bytes in a Uint8Array and return the integer sum
+function sumBytes(u8)
+{
+    var s = 0;
+    for (var i = 0; i < u8.length; i++) s += u8[i];
+    return s;
+}
+
+// Find a nonce (minimally encoded per Bitcoin Script numeric encoding)
+// such that sum(op_hash160(op_cat(msg, nonce))) === checksum.
+// Parameters:
+// - msg: Uint8Array
+// - checksum: integer target sum
+// - opts: optional object {maxNonce: number (default 2**32-1)}
+// Returns: integer nonce (numeric) when found, or null if not found within maxNonce.
+function find_nonce(msg, checksum, opts)
+{
+    opts = opts || {};
+    var maxNonce = (typeof opts.maxNonce === 'number') ? opts.maxNonce : 0xFFFFFFFF;
+
+    // quick validation
+    if (!(msg instanceof Uint8Array)) throw new Error('msg must be Uint8Array');
+    if (typeof checksum !== 'number') throw new Error('checksum must be a number');
+
+    for (var n = 0; n <= maxNonce; n++) {
+        var nonce = intToScriptNum(n);
+        var cat = op_cat(msg, nonce);
+        var h160 = op_hash160(cat);
+        var s = sumBytes(h160);
+        if (s === checksum) return n;
+    }
+
+    return null;
+}
+
 
 /*
 function snippet_byte_start(j)
